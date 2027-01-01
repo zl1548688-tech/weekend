@@ -1129,19 +1129,27 @@
         }
       }
 
+      let isCloudBusy = false;
+      let lastAutoPullAt = 0;
+
       async function githubFetch(url, options, token) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 12000);
+        const method = (options.method || 'GET').toUpperCase();
+        const headers = {
+          'Accept': 'application/vnd.github+json',
+          'Authorization': `token ${token}`,
+          ...(options.headers || {})
+        };
+        if (method !== 'GET' && !headers['Content-Type']) {
+          headers['Content-Type'] = 'application/json';
+        }
         try {
           const res = await fetch(url, {
             ...options,
+            cache: 'no-store',
             signal: ctrl.signal,
-            headers: {
-              'Accept': 'application/vnd.github+json',
-              'Authorization': `token ${token}`,
-              'Content-Type': 'application/json',
-              ...(options.headers || {})
-            }
+            headers
           });
           if (!res.ok) {
             const errTxt = await res.text().catch(() => '');
@@ -1155,7 +1163,7 @@
 
       function scheduleAutoPush() {
         if (autoPushTimer) clearTimeout(autoPushTimer);
-        autoPushTimer = setTimeout(() => { pushToCloud(true); }, 1500);
+        autoPushTimer = setTimeout(() => { pushToCloud(true); }, 350);
       }
 
       async function pushToCloud(silent = false) {
@@ -1163,6 +1171,7 @@
           if (!silent) showToast('请先填写 GitHub 私人密钥');
           return false;
         }
+        isCloudBusy = true;
         updateSyncUI('syncing');
         const payload = JSON.stringify({
           students: state.students,
@@ -1203,6 +1212,8 @@
           updateSyncUI('error', `上传失败：${err.name === 'AbortError' ? '连接超时，请稍后重试' : err.message}`);
           if (!silent) showToast(`云端上传失败：${err.name === 'AbortError' ? '网络超时' : '请检查密钥是否勾选 gist 权限'}`);
           return false;
+        } finally {
+          isCloudBusy = false;
         }
       }
 
@@ -1211,39 +1222,62 @@
           if (!isAuto) showToast('请先填写 GitHub 密钥和云端档案 ID');
           return false;
         }
+        if (isAuto && isCloudBusy) return false;
+        isCloudBusy = true;
+        lastAutoPullAt = Date.now();
         updateSyncUI('syncing');
         try {
-          const data = await githubFetch(`https://api.github.com/gists/${encodeURIComponent(syncCfg.gistId)}`, { method: 'GET' }, syncCfg.token);
+          // Cache-busted GET so GitHub 60s HTTP cache never returns stale data
+          const url = `https://api.github.com/gists/${encodeURIComponent(syncCfg.gistId)}?_t=${Date.now()}`;
+          const data = await githubFetch(url, { method: 'GET' }, syncCfg.token);
           const fileObj = data && data.files && (data.files['heykiddo_weekend_data.json'] || Object.values(data.files)[0]);
           if (!fileObj || !fileObj.content) throw new Error('云端档案内容为空');
           const cloud = JSON.parse(fileObj.content);
           if (!Array.isArray(cloud.students) || !Array.isArray(cloud.sessions)) throw new Error('云端数据格式不正确');
 
+          const beforeSnap = JSON.stringify({ students: state.students, sessions: state.sessions, settledLogs: state.settledLogs });
+          const cloudSnap = JSON.stringify({
+            students: cloud.students,
+            sessions: cloud.sessions,
+            settledLogs: Array.isArray(cloud.settledLogs) ? cloud.settledLogs : []
+          });
           const cloudTs = Number(cloud.updatedAt) || 0;
           const localTs = Number(state.updatedAt) || 0;
-          if (isAuto && localTs > cloudTs && (state.sessions.length > 0 || state.settledLogs.length > 0)) {
-            // Local is newer, push local up to keep cloud fresh
-            await pushToCloud(true);
-            return true;
-          }
-          if (!isAuto || cloudTs >= localTs || (!state.sessions.length && !state.settledLogs.length)) {
-            state.students = cloud.students;
-            state.sessions = cloud.sessions;
-            state.settledLogs = Array.isArray(cloud.settledLogs) ? cloud.settledLogs : [];
-            state.updatedAt = cloudTs || Date.now();
-            saveState(true);
-            renderAll();
+
+          if (!isAuto || cloudTs >= localTs || beforeSnap !== cloudSnap) {
+            // If auto-pull and local is strictly newer by > 2s, push local up; otherwise adopt cloud
+            if (isAuto && localTs > cloudTs + 2000) {
+              isCloudBusy = false;
+              await pushToCloud(true);
+              return true;
+            }
+            if (beforeSnap !== cloudSnap || !isAuto) {
+              state.students = cloud.students;
+              state.sessions = cloud.sessions;
+              state.settledLogs = Array.isArray(cloud.settledLogs) ? cloud.settledLogs : [];
+              state.updatedAt = cloudTs || Date.now();
+              saveState(true);
+              renderAll();
+              showToast(isAuto ? '已自动同步云端最新数据' : '已从云端拉取最新数据');
+            }
           }
           syncCfg.lastSyncAt = new Date().toISOString();
           saveSyncConfig();
           updateSyncUI('idle');
-          showToast(isAuto ? '已自动同步云端最新数据' : '已从云端拉取最新数据');
           return true;
         } catch (err) {
           updateSyncUI('error', `拉取失败：${err.name === 'AbortError' ? '连接超时' : err.message}`);
           if (!isAuto) showToast(`云端拉取失败：${err.name === 'AbortError' ? '网络超时' : '请检查密钥或档案 ID'}`);
           return false;
+        } finally {
+          isCloudBusy = false;
         }
+      }
+
+      function triggerFocusPull() {
+        if (!syncCfg.token || !syncCfg.gistId || isCloudBusy) return;
+        if (Date.now() - lastAutoPullAt < 3500) return;
+        pullFromCloud(true);
       }
 
       function openCloudSyncModal() {
@@ -3401,6 +3435,10 @@
       if (syncCfg.token && syncCfg.gistId) {
         pullFromCloud(true);
       }
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') triggerFocusPull();
+      });
+      window.addEventListener('focus', triggerFocusPull);
     })();
   </script>
 </body>
