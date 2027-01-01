@@ -825,13 +825,24 @@
         </div>
         <div class="batch-dates-box">
           <div class="batch-dates-head">
-            <span><strong>上课日期预览</strong>（点一下某天即可标为「请假跳过」）</span>
+            <span><strong>上课日期预览</strong>（点日期标「请假」，点「改」可调课）</span>
             <div style="display:flex;gap:6px;">
               <button type="button" id="bSelectAllDatesBtn" class="btn btn-outline btn-sm" style="padding:2px 8px;font-size:11px;">全选上课</button>
               <button type="button" id="bClearSkipBtn" class="btn btn-outline btn-sm" style="padding:2px 8px;font-size:11px;">全部请假</button>
             </div>
           </div>
+          <div id="bRescheduleBar" class="hidden" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:12px;">
+            <span id="bRescheduleLabel" style="color:#92400e;font-weight:600;">调课改期：</span>
+            <input id="bRescheduleInput" type="date" style="padding:3px 7px;border:1px solid #f59e0b;border-radius:6px;font-size:12px;background:#fff;" />
+            <button type="button" id="bRescheduleOkBtn" class="btn btn-primary btn-sm" style="padding:3px 9px;font-size:11px;">确认改期</button>
+            <button type="button" id="bRescheduleCancelBtn" class="btn btn-outline btn-sm" style="padding:3px 8px;font-size:11px;">取消</button>
+          </div>
           <div id="bDatesList" class="batch-date-grid"></div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+            <span style="font-size:12px;color:var(--muted);">节假日/临时加课：</span>
+            <input id="bExtraDateInput" type="date" style="padding:4px 8px;border:1px solid var(--border);border-radius:7px;font-size:12px;background:#fff;" />
+            <button type="button" id="bAddExtraDateBtn" class="btn btn-indigo-soft btn-sm" style="padding:4px 10px;font-size:12px;">+ 添加日期</button>
+          </div>
         </div>
         <div class="preview-banner">
           <span id="bSummaryDetail">将生成 0 次课</span>
@@ -1001,6 +1012,9 @@
         pendingConfirm: null,
         batchWeekdays: new Set([6]),
         batchSkipped: new Set(),
+        batchExtraDates: new Set(),
+        batchDateOverrides: new Map(),
+        batchEditingDate: null,
         batchDeleteMode: false,
         selectedSessionIds: new Set()
       };
@@ -2632,40 +2646,60 @@
         document.getElementById('bHours').value = initCnt * 2;
 
         state.batchWeekdays = new Set([6]);
+        state.batchExtraDates = new Set();
+        state.batchDateOverrides = new Map();
+        state.batchEditingDate = null;
+        document.getElementById('bRescheduleBar').classList.add('hidden');
         document.querySelectorAll('#bWeekdays .wd-pill').forEach(btn => {
           btn.classList.toggle('active', state.batchWeekdays.has(Number(btn.dataset.wd)));
         });
         setBatchDateRange('thisMonth');
+        document.getElementById('bExtraDateInput').value = document.getElementById('bStartDate').value || '';
         openModal('batchModal');
       }
 
-      function computeBatchDates() {
+      function computeBatchDateEntries() {
         const sVal = document.getElementById('bStartDate').value;
         const eVal = document.getElementById('bEndDate').value;
-        if (!sVal || !eVal || sVal > eVal || !state.batchWeekdays.size) return [];
-        const dates = [];
-        const cur = new Date(sVal + 'T00:00:00');
-        const end = new Date(eVal + 'T00:00:00');
-        let guard = 0;
-        while (cur <= end && guard < 366) {
-          if (state.batchWeekdays.has(cur.getDay())) dates.push(fmtISO(cur));
-          cur.setDate(cur.getDate() + 1);
-          guard++;
+        const byFinalDate = new Map();
+        if (sVal && eVal && sVal <= eVal && state.batchWeekdays.size) {
+          const cur = new Date(sVal + 'T00:00:00');
+          const end = new Date(eVal + 'T00:00:00');
+          let guard = 0;
+          while (cur <= end && guard < 366) {
+            if (state.batchWeekdays.has(cur.getDay())) {
+              const orig = fmtISO(cur);
+              const overridden = state.batchDateOverrides.get(orig);
+              const finalD = overridden || orig;
+              byFinalDate.set(finalD, { date: finalD, origDate: orig, kind: overridden ? 'rescheduled' : 'regular' });
+            }
+            cur.setDate(cur.getDate() + 1);
+            guard++;
+          }
         }
-        return dates;
+        for (const extraD of state.batchExtraDates) {
+          if (!byFinalDate.has(extraD)) {
+            byFinalDate.set(extraD, { date: extraD, origDate: extraD, kind: 'extra' });
+          }
+        }
+        return Array.from(byFinalDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+      }
+
+      function computeBatchDates() {
+        return computeBatchDateEntries().map(x => x.date);
       }
 
       function renderBatchPreview() {
         const box = document.getElementById('bDatesList');
         const detail = document.getElementById('bSummaryDetail');
         const feeEl = document.getElementById('bSummaryFee');
-        const dates = computeBatchDates();
+        const entries = computeBatchDateEntries();
         const stuId = document.getElementById('bStudent').value;
         const startT = document.getElementById('bStart').value;
         const subj = document.getElementById('bSubject').value.trim();
 
-        if (!dates.length) {
-          box.innerHTML = '<div style="font-size:12px;color:#94a3b8;padding:6px 0;">请检查起止日期并至少勾选一个上课星期</div>';
+        if (!entries.length) {
+          box.innerHTML = '<div style="font-size:12px;color:#94a3b8;padding:6px 0;">请勾选上课星期，或在下方手动添加节假日/调课日期</div>';
           detail.textContent = '将生成 0 次课';
           feeEl.textContent = '¥0';
           return;
@@ -2674,14 +2708,25 @@
         const existingKey = new Set(state.sessions.filter(s => s.studentId === stuId).map(s => `${s.date}|${s.start}|${(s.subject || '').trim()}`));
         let activeCnt = 0;
         let skipCnt = 0;
-        box.innerHTML = dates.map(d => {
+        box.innerHTML = entries.map(ent => {
+          const d = ent.date;
           const isSkip = state.batchSkipped.has(d);
           const isDup = existingKey.has(`${d}|${startT}|${subj}`);
           if (isSkip) skipCnt++; else activeCnt++;
-          return `<button type="button" data-toggle-bdate="${d}" class="date-chip ${isSkip ? 'skipped' : ''}">
-            <span>${fmtCNDate(d)} ${getWeekdayCN(d)}</span>
-            <span class="tag-mini">${isSkip ? '请假' : (isDup ? '已有' : '✓')}</span>
-          </button>`;
+          const kindTag = ent.kind === 'rescheduled'
+            ? '<span style="font-size:10px;padding:1px 4px;border-radius:4px;background:#fef3c7;color:#b45309;font-weight:600;">调课</span>'
+            : (ent.kind === 'extra'
+              ? '<span style="font-size:10px;padding:1px 4px;border-radius:4px;background:#e0e7ff;color:#4338ca;font-weight:600;">加课</span>'
+              : '');
+          return `<div class="date-chip ${isSkip ? 'skipped' : ''}" style="display:inline-flex;align-items:center;gap:5px;padding-right:6px;">
+            <span data-toggle-bdate="${d}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;">
+              <span>${fmtCNDate(d)} ${getWeekdayCN(d)}</span>
+              ${kindTag}
+              <span class="tag-mini">${isSkip ? '请假' : (isDup ? '已有' : '✓')}</span>
+            </span>
+            ${!isSkip ? `<button type="button" data-resched-bdate="${ent.origDate}" data-resched-cur="${d}" data-resched-kind="${ent.kind}" style="border:none;background:rgba(15,23,42,.06);color:#475569;border-radius:4px;padding:1px 5px;font-size:11px;cursor:pointer;" title="调课改到其他日期">改</button>` : ''}
+            ${ent.kind === 'extra' ? `<button type="button" data-rm-extra-bdate="${d}" style="border:none;background:transparent;color:#94a3b8;font-size:12px;cursor:pointer;padding:0 2px;" title="移除该加课日期">✕</button>` : ''}
+          </div>`;
         }).join('');
 
         const dayHrs = Number(document.getElementById('bHours').value) || 0;
@@ -3238,12 +3283,60 @@
         document.getElementById('bStart').addEventListener('change', recalcBatchHoursFromTime);
         document.getElementById('bEnd').addEventListener('change', recalcBatchHoursFromTime);
         document.getElementById('bDatesList').addEventListener('click', e => {
+          const rmExtra = e.target.closest('[data-rm-extra-bdate]');
+          if (rmExtra) {
+            const d = rmExtra.dataset.rmExtraBdate;
+            state.batchExtraDates.delete(d);
+            state.batchSkipped.delete(d);
+            renderBatchPreview();
+            return;
+          }
+          const resched = e.target.closest('[data-resched-bdate]');
+          if (resched) {
+            state.batchEditingDate = {
+              orig: resched.dataset.reschedBdate,
+              cur: resched.dataset.reschedCur,
+              kind: resched.dataset.reschedKind
+            };
+            document.getElementById('bRescheduleLabel').textContent = `把 ${fmtCNDate(state.batchEditingDate.cur)} ${getWeekdayCN(state.batchEditingDate.cur)} 调课改到：`;
+            document.getElementById('bRescheduleInput').value = state.batchEditingDate.cur;
+            document.getElementById('bRescheduleBar').classList.remove('hidden');
+            return;
+          }
           const chip = e.target.closest('[data-toggle-bdate]');
           if (!chip) return;
           const d = chip.dataset.toggleBdate;
           if (state.batchSkipped.has(d)) state.batchSkipped.delete(d);
           else state.batchSkipped.add(d);
           renderBatchPreview();
+        });
+        document.getElementById('bRescheduleOkBtn').addEventListener('click', () => {
+          const target = state.batchEditingDate;
+          const newD = document.getElementById('bRescheduleInput').value;
+          if (!target || !newD) return;
+          if (target.kind === 'extra') {
+            state.batchExtraDates.delete(target.cur);
+            state.batchExtraDates.add(newD);
+          } else {
+            if (newD === target.orig) state.batchDateOverrides.delete(target.orig);
+            else state.batchDateOverrides.set(target.orig, newD);
+          }
+          state.batchSkipped.delete(newD);
+          state.batchEditingDate = null;
+          document.getElementById('bRescheduleBar').classList.add('hidden');
+          renderBatchPreview();
+        });
+        document.getElementById('bRescheduleCancelBtn').addEventListener('click', () => {
+          state.batchEditingDate = null;
+          document.getElementById('bRescheduleBar').classList.add('hidden');
+        });
+        document.getElementById('bAddExtraDateBtn').addEventListener('click', () => {
+          const d = document.getElementById('bExtraDateInput').value;
+          if (!d) { showToast('请先选择要添加的日期'); return; }
+          state.batchExtraDates.add(d);
+          state.batchSkipped.delete(d);
+          renderBatchPreview();
+          showToast(`已添加 ${fmtCNDate(d)}（${getWeekdayCN(d)}）`);
         });
         document.getElementById('bSelectAllDatesBtn').addEventListener('click', () => {
           state.batchSkipped.clear();
