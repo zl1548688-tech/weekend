@@ -984,7 +984,7 @@
       };
 
       const SYNC_KEY = 'heykiddo_weekend_sync_cfg_v1';
-      let syncCfg = { token: '', gistId: '', lastSyncAt: '' };
+      let syncCfg = { token: '', gistId: '', lastSyncAt: '', dirty: false };
       let autoPushTimer = null;
 
       const state = {
@@ -1061,7 +1061,13 @@
       }
 
       function saveState(skipCloudPush = false) {
-        if (!skipCloudPush) state.updatedAt = Date.now();
+        if (!skipCloudPush) {
+          state.updatedAt = Date.now();
+          if (syncCfg.token && syncCfg.gistId) {
+            syncCfg.dirty = true;
+            saveSyncConfig();
+          }
+        }
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify({
             students: state.students,
@@ -1083,7 +1089,8 @@
             syncCfg = {
               token: String(p.token || '').trim(),
               gistId: String(p.gistId || '').trim(),
-              lastSyncAt: String(p.lastSyncAt || '')
+              lastSyncAt: String(p.lastSyncAt || ''),
+              dirty: !!p.dirty
             };
           }
         } catch (e) {}
@@ -1203,6 +1210,7 @@
               })
             }, syncCfg.token);
           }
+          syncCfg.dirty = false;
           syncCfg.lastSyncAt = new Date().toISOString();
           saveSyncConfig();
           updateSyncUI('idle');
@@ -1223,11 +1231,14 @@
           return false;
         }
         if (isAuto && isCloudBusy) return false;
+        // If this device has genuine unsynced local edits, push them first instead of pulling
+        if (isAuto && syncCfg.dirty) {
+          return await pushToCloud(true);
+        }
         isCloudBusy = true;
         lastAutoPullAt = Date.now();
-        updateSyncUI('syncing');
+        if (!isAuto) updateSyncUI('syncing');
         try {
-          // Cache-busted GET so GitHub 60s HTTP cache never returns stale data
           const url = `https://api.github.com/gists/${encodeURIComponent(syncCfg.gistId)}?_t=${Date.now()}`;
           const data = await githubFetch(url, { method: 'GET' }, syncCfg.token);
           const fileObj = data && data.files && (data.files['heykiddo_weekend_data.json'] || Object.values(data.files)[0]);
@@ -1241,25 +1252,17 @@
             sessions: cloud.sessions,
             settledLogs: Array.isArray(cloud.settledLogs) ? cloud.settledLogs : []
           });
-          const cloudTs = Number(cloud.updatedAt) || 0;
-          const localTs = Number(state.updatedAt) || 0;
 
-          if (!isAuto || cloudTs >= localTs || beforeSnap !== cloudSnap) {
-            // If auto-pull and local is strictly newer by > 2s, push local up; otherwise adopt cloud
-            if (isAuto && localTs > cloudTs + 2000) {
-              isCloudBusy = false;
-              await pushToCloud(true);
-              return true;
-            }
-            if (beforeSnap !== cloudSnap || !isAuto) {
-              state.students = cloud.students;
-              state.sessions = cloud.sessions;
-              state.settledLogs = Array.isArray(cloud.settledLogs) ? cloud.settledLogs : [];
-              state.updatedAt = cloudTs || Date.now();
-              saveState(true);
-              renderAll();
-              showToast(isAuto ? '已自动同步云端最新数据' : '已从云端拉取最新数据');
-            }
+          // Idle device always trusts cloud (immune to clock skew between phone and PC)
+          if (beforeSnap !== cloudSnap || !isAuto) {
+            state.students = cloud.students;
+            state.sessions = cloud.sessions;
+            state.settledLogs = Array.isArray(cloud.settledLogs) ? cloud.settledLogs : [];
+            state.updatedAt = Number(cloud.updatedAt) || Date.now();
+            syncCfg.dirty = false;
+            saveState(true);
+            renderAll();
+            showToast(isAuto ? '已自动同步云端最新数据' : '已从云端拉取最新数据');
           }
           syncCfg.lastSyncAt = new Date().toISOString();
           saveSyncConfig();
@@ -2911,7 +2914,7 @@
         });
         document.getElementById('syncDisconnectBtn').addEventListener('click', () => {
           openConfirm('断开本设备的云端同步？', '仅清除本机保存的同步密钥，本地和云端的课程记录都不会被删除。', () => {
-            syncCfg = { token: '', gistId: '', lastSyncAt: '' };
+            syncCfg = { token: '', gistId: '', lastSyncAt: '', dirty: false };
             saveSyncConfig();
             document.getElementById('syncTokenInput').value = '';
             document.getElementById('syncGistIdInput').value = '';
@@ -3439,6 +3442,9 @@
         if (document.visibilityState === 'visible') triggerFocusPull();
       });
       window.addEventListener('focus', triggerFocusPull);
+      setInterval(() => {
+        if (document.visibilityState === 'visible') triggerFocusPull();
+      }, 12000);
     })();
   </script>
 </body>
